@@ -1,0 +1,113 @@
+name: Reusable Dependabot Auto-Merge
+
+# Called by .github/workflows/dependabot-auto-merge.yml in each repository.
+# Squash-merges Dependabot pull requests only when ALL of these hold:
+#   - the pull request was opened by dependabot[bot]
+#   - the update is a semver patch or minor bump (major bumps are left for manual review)
+#   - at least one other CI check completed successfully
+#   - no other CI check failed or is still pending
+# Checks merge directly after verifying CI, so "Allow auto-merge" is not required.
+
+on:
+  workflow_call:
+    inputs:
+      allow-minor:
+        description: "Auto-merge minor bumps in addition to patch bumps"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide eligibility (patch/minor only)
+        id: eligibility
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          ALLOW_MINOR: ${{ inputs.allow-minor }}
+        run: |
+          echo "Dependabot update-type: $UPDATE_TYPE"
+          if [ "$UPDATE_TYPE" = "version-update:semver-patch" ]; then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+          elif [ "$UPDATE_TYPE" = "version-update:semver-minor" ] && [ "$ALLOW_MINOR" = "true" ]; then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "Not a patch/minor update. Leaving this pull request for manual review."
+          fi
+
+      - name: Wait for CI checks and verify at least one check passed
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SELF_CHECK_ID: ${{ job.check_run_id }}
+        run: |
+          set -euo pipefail
+          sleep 20
+          for i in $(seq 1 40); do
+            runs=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs[]' | jq -s '.')
+            statuses=$(gh api "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" --jq '.statuses')
+            # Ignore this auto-merge job's own check run.
+            others=$(echo "$runs" | jq --arg self "$SELF_CHECK_ID" '[.[] | select((.id | tostring) != $self)]')
+            total=$(( $(echo "$others" | jq 'length') + $(echo "$statuses" | jq 'length') ))
+            pending=$(( $(echo "$others" | jq '[.[] | select(.status != "completed")] | length') + $(echo "$statuses" | jq '[.[] | select(.state == "pending")] | length') ))
+            failed=$(( $(echo "$others" | jq '[.[] | select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not))] | length') + $(echo "$statuses" | jq '[.[] | select(.state == "failure" or .state == "error")] | length') ))
+            passed=$(( $(echo "$others" | jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length') + $(echo "$statuses" | jq '[.[] | select(.state == "success")] | length') ))
+
+            if [ "$failed" -gt 0 ]; then
+              echo "::error::One or more CI checks failed ($failed). Not merging."
+              exit 1
+            fi
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+              if [ "$passed" -ge 1 ]; then
+                echo "Verified: $passed CI check(s) passed, 0 failed, 0 pending."
+                exit 0
+              fi
+              echo "::error::CI finished but no check succeeded (total=$total). Not merging."
+              exit 1
+            fi
+            echo "Waiting for CI checks (attempt $i/40: total=$total, pending=$pending, passed=$passed)..."
+            sleep 15
+          done
+          echo "::error::Timed out waiting for at least one passing CI check. Not merging."
+          exit 1
+
+      - name: Squash-merge patch/minor Dependabot pull request
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Re-check right before merging: PR must still be open, from Dependabot,
+          # unchanged, and mergeable.
+          pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          state=$(echo "$pr" | jq -r '.state')
+          author=$(echo "$pr" | jq -r '.user.login')
+          sha=$(echo "$pr" | jq -r '.head.sha')
+          if [ "$state" != "open" ] || [ "$author" != "dependabot[bot]" ] || [ "$sha" != "$HEAD_SHA" ]; then
+            echo "Pull request changed or is no longer open (state=$state, author=$author). Not merging."
+            exit 0
+          fi
+          gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f merge_method=squash -f sha="$HEAD_SHA"
+          echo "Squash-merged Dependabot pull request #$PR_NUMBER."
