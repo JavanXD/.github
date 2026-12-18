@@ -3,11 +3,10 @@ name: Reusable Dependabot Auto-Merge
 # Called by .github/workflows/dependabot-auto-merge.yml in each repository on
 # check_suite: completed (zero polling). Squash-merges a Dependabot pull request
 # only when ALL of these hold:
-#   - the pull request is open, not a draft, and was opened by dependabot[bot]
-#   - every dependency bump in the pull request is a semver patch or minor bump
-#     (major or ambiguous bumps are left for manual review)
-#   - at least one other CI check exists and every other CI check completed with
-#     success, skipped or neutral
+#   - the pull request is open, not a draft, same-repo (never a fork), opened by dependabot[bot]
+#   - every commit is authored/committed by Dependabot with a verified signature
+#   - every dependency bump is parsed from verified commit messages only (semver patch or minor)
+#   - at least one real CI success (check run or classic commit status) and no failing checks
 # Checks are read exactly once; there is no waiting loop.
 
 on:
@@ -25,6 +24,9 @@ jobs:
   auto-merge:
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    concurrency:
+      group: auto-merge-${{ inputs.head_sha }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -47,6 +49,9 @@ jobs:
           self_id = os.environ.get("SELF_CHECK_ID", "")
           suite_id = os.environ.get("SUITE_ID", "")
 
+          ALLOWED_UPDATE_TYPES = {"version-update:semver-patch", "version-update:semver-minor"}
+          COMMITTER_LOGINS = ("dependabot[bot]", "web-flow")
+
           def api(path, *args):
               out = subprocess.run(["gh", "api", path, *args], capture_output=True, text=True)
               if out.returncode != 0:
@@ -57,6 +62,94 @@ jobs:
           def stop(msg):
               print(msg)
               sys.exit(0)
+
+          def is_self_check_run(run):
+              if str(run.get("id")) == self_id:
+                  return True
+              name = run.get("name") or ""
+              return name == "auto-merge" or name.startswith("auto-merge / ")
+
+          def verify_commit_provenance(commits, pr_num):
+              if not commits:
+                  stop(f"PR #{pr_num}: no commits on pull request. Not merging.")
+              if len(commits) >= 100:
+                  stop(f"PR #{pr_num}: too many commits (>= 100). Not merging.")
+              for c in commits:
+                  author = (c.get("author") or {}).get("login")
+                  committer = (c.get("committer") or {}).get("login")
+                  verified = ((c.get("commit") or {}).get("verification") or {}).get("verified")
+                  if author != "dependabot[bot]":
+                      stop(f"PR #{pr_num}: commit authorship is not dependabot[bot]. Not merging.")
+                  if committer not in COMMITTER_LOGINS:
+                      stop(f"PR #{pr_num}: committer is not dependabot[bot] or web-flow. Not merging.")
+                  if verified is not True:
+                      stop(f"PR #{pr_num}: commit signature is not verified. Not merging.")
+
+          def parse_dependabot_update_types_from_messages(messages, pr_num):
+              """Parse dependency metadata only from verified commit messages."""
+              found_any = False
+              for text in messages:
+                  lines = text.splitlines()
+                  for i, line in enumerate(lines):
+                      m = re.match(r"^\s*-\s*dependency-name:\s*(.+?)\s*$", line)
+                      if not m:
+                          continue
+                      found_any = True
+                      ut = None
+                      for nxt in lines[i + 1 :]:
+                          if re.match(r"^\s*-\s*dependency-name:", nxt) or nxt.strip() == "...":
+                              break
+                          u = re.match(r"^\s*update-type:\s*(\S+)\s*$", nxt)
+                          if u:
+                              ut = u.group(1)
+                              break
+                      if ut not in ALLOWED_UPDATE_TYPES:
+                          stop(
+                              f"PR #{pr_num}: {m.group(1)} has update-type {ut or 'missing'} "
+                              "(major or ambiguous). Leaving for manual review."
+                          )
+                  for line in lines:
+                      u = re.match(r"^\s*update-type:\s*(\S+)\s*$", line)
+                      if u and u.group(1) not in ALLOWED_UPDATE_TYPES:
+                          stop(
+                              f"PR #{pr_num}: update-type {u.group(1)} is not patch/minor. "
+                              "Leaving for manual review."
+                          )
+              if not found_any:
+                  stop(
+                      f"PR #{pr_num}: no Dependabot dependency metadata in commit messages "
+                      "(ambiguous). Leaving for manual review."
+                  )
+              return True
+
+          def evaluate_ci_gates(check_runs, commit_status, pr_num):
+              """Require every other check to be OK and at least one real success."""
+              others = [r for r in check_runs if not is_self_check_run(r)]
+              bad_runs = [
+                  r
+                  for r in others
+                  if r.get("status") != "completed"
+                  or r.get("conclusion") not in ("success", "skipped", "neutral")
+              ]
+              if bad_runs:
+                  stop(f"PR #{pr_num}: {len(bad_runs)} other CI check(s) pending or not successful. Not merging.")
+
+              status = commit_status or {}
+              total = status.get("total_count", 0)
+              state = status.get("state")
+              if total > 0 and state != "success":
+                  stop(f"PR #{pr_num}: classic commit status is {state!r}, not success. Not merging.")
+
+              success_runs = [r for r in others if r.get("conclusion") == "success"]
+              classic_ok = total > 0 and state == "success"
+              if not success_runs and not classic_ok:
+                  stop(
+                      f"PR #{pr_num}: no successful CI check (only skipped/neutral or none). Not merging."
+                  )
+              if others:
+                  print(f"PR #{pr_num}: {len(others)} other CI check run(s) OK; {len(success_runs)} success.")
+              if classic_ok:
+                  print(f"PR #{pr_num}: classic commit status success ({total} status(es)).")
 
           if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
               stop("Invalid head_sha. Not merging.")
@@ -69,14 +162,16 @@ jobs:
               if names and all(n == "auto-merge" or n.startswith("auto-merge / ") for n in names):
                   stop("Check suite belongs to the auto-merge workflow itself. Nothing to do.")
 
-          # 1. Open, non-draft Dependabot pull request for this head commit.
+          # 1. Open, non-draft, same-repo Dependabot pull request for this head commit.
           pulls = api(f"repos/{repo}/commits/{sha}/pulls?per_page=100") or []
           candidates = [
-              p for p in pulls
+              p
+              for p in pulls
               if p.get("state") == "open"
               and (p.get("user") or {}).get("login") == "dependabot[bot]"
               and not p.get("draft")
               and (p.get("head") or {}).get("sha") == sha
+              and ((p.get("head") or {}).get("repo") or {}).get("full_name") == repo
               and ((p.get("base") or {}).get("repo") or {}).get("full_name") == repo
           ]
           if not candidates:
@@ -84,62 +179,44 @@ jobs:
           pr = candidates[0]
           num = pr["number"]
 
-          # 2. Every bump must be strictly semver patch or minor.
-          texts = [pr.get("title") or "", pr.get("body") or ""]
           commits = api(f"repos/{repo}/pulls/{num}/commits?per_page=100") or []
-          texts += [c["commit"]["message"] for c in commits]
-          allowed = {"version-update:semver-patch", "version-update:semver-minor"}
-          found_any = False
-          for text in texts:
-              lines = text.splitlines()
-              for i, line in enumerate(lines):
-                  m = re.match(r"^\s*-\s*dependency-name:\s*(.+?)\s*$", line)
-                  if not m:
-                      continue
-                  found_any = True
-                  ut = None
-                  for nxt in lines[i + 1:]:
-                      if re.match(r"^\s*-\s*dependency-name:", nxt) or nxt.strip() == "...":
-                          break
-                      u = re.match(r"^\s*update-type:\s*(\S+)\s*$", nxt)
-                      if u:
-                          ut = u.group(1)
-                          break
-                  if ut not in allowed:
-                      stop(f"PR #{num}: {m.group(1)} has update-type {ut or 'missing'} (major or ambiguous). Leaving for manual review.")
-              for line in lines:
-                  u = re.match(r"^\s*update-type:\s*(\S+)\s*$", line)
-                  if u and u.group(1) not in allowed:
-                      stop(f"PR #{num}: update-type {u.group(1)} is not patch/minor. Leaving for manual review.")
-          if not found_any:
-              stop(f"PR #{num}: no Dependabot dependency metadata found (ambiguous). Leaving for manual review.")
+          verify_commit_provenance(commits, num)
+
+          # 2. Every bump must be strictly semver patch or minor (commit messages only).
+          commit_messages = [(c.get("commit") or {}).get("message") or "" for c in commits]
+          parse_dependabot_update_types_from_messages(commit_messages, num)
           print(f"PR #{num}: all dependency bumps are patch/minor.")
 
-          # 3. Check other CI check runs once (no polling).
+          # 3. Check runs and classic commit status once (no polling).
           runs = (api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100") or {}).get("check_runs", [])
-          others = [
-              r for r in runs
-              if str(r.get("id")) != self_id
-              and not (r.get("name") == "auto-merge" or r.get("name", "").startswith("auto-merge / "))
-          ]
-          if not others:
-              stop(f"PR #{num}: no other CI check runs found. Not merging.")
-          bad = [
-              r for r in others
-              if r.get("status") != "completed" or r.get("conclusion") not in ("success", "skipped", "neutral")
-          ]
-          if bad:
-              stop(f"PR #{num}: {len(bad)} other CI check(s) pending or not successful. Not merging.")
-          print(f"PR #{num}: {len(others)} other CI check(s) completed successfully.")
+          status_payload = api(f"repos/{repo}/commits/{sha}/status") or {}
+          evaluate_ci_gates(runs, status_payload, num)
 
           # 4. Re-check the pull request, then squash-merge exactly this head SHA.
           cur = api(f"repos/{repo}/pulls/{num}") or {}
-          if (cur.get("state") != "open" or (cur.get("user") or {}).get("login") != "dependabot[bot]"
-                  or cur.get("draft") or (cur.get("head") or {}).get("sha") != sha):
+          if (
+              cur.get("state") != "open"
+              or (cur.get("user") or {}).get("login") != "dependabot[bot]"
+              or cur.get("draft")
+              or (cur.get("head") or {}).get("sha") != sha
+              or ((cur.get("head") or {}).get("repo") or {}).get("full_name") != repo
+          ):
               stop(f"PR #{num} changed or is no longer open. Not merging.")
           res = subprocess.run(
-              ["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{num}/merge", "-f", "merge_method=squash", "-f", f"sha={sha}"],
-              capture_output=True, text=True)
+              [
+                  "gh",
+                  "api",
+                  "-X",
+                  "PUT",
+                  f"repos/{repo}/pulls/{num}/merge",
+                  "-f",
+                  "merge_method=squash",
+                  "-f",
+                  f"sha={sha}",
+              ],
+              capture_output=True,
+              text=True,
+          )
           print(res.stdout.strip())
           if res.returncode != 0:
               print(f"Merge of PR #{num} failed: {res.stderr.strip()}")
