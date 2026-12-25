@@ -1,31 +1,41 @@
 name: Reusable Dependabot Auto-Merge
 
 # Called by .github/workflows/dependabot-auto-merge.yml in each repository on
-# check_suite: completed (zero polling). Squash-merges a Dependabot pull request
-# only when ALL of these hold:
+# workflow_run: completed of that repository's pull-request CI workflow(s)
+# (zero polling). check_suite is not used because GitHub does not deliver
+# check_suite events for check suites created by GitHub Actions itself.
+# Squash-merges a Dependabot pull request only when ALL of these hold:
+#   - the triggering workflow run concluded with success and was caused by a pull_request
 #   - the pull request is open, not a draft, same-repo (never a fork), opened by dependabot[bot]
 #   - every commit is authored/committed by Dependabot with a verified signature
 #   - every dependency bump is parsed from verified commit messages only (semver patch or minor)
 #   - at least one real CI success (check run or classic commit status) and no failing checks
-# Checks are read exactly once; there is no waiting loop.
+# Checks are read exactly once; there is no waiting loop. Nothing from the pull
+# request is checked out or executed.
 
 on:
   workflow_call:
     inputs:
       head_sha:
-        description: "Head commit SHA of the completed check suite"
-        required: true
+        description: "Optional head commit SHA override. Defaults to github.event.workflow_run.head_sha."
+        required: false
         type: string
+        default: ""
+      runs_on:
+        description: "Runner for the auto-merge job: a label (ubuntu-latest) or a JSON array of labels, e.g. '[\"self-hosted\",\"linux\",\"x64\",\"plesk-docker\"]'."
+        required: false
+        type: string
+        default: "ubuntu-latest"
 
 permissions:
   contents: read
 
 jobs:
   auto-merge:
-    runs-on: ubuntu-latest
+    runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
     timeout-minutes: 2
     concurrency:
-      group: auto-merge-${{ inputs.head_sha }}
+      group: auto-merge-${{ inputs.head_sha || github.event.workflow_run.head_sha || github.run_id }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -36,18 +46,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ inputs.head_sha }}
+          HEAD_SHA: ${{ inputs.head_sha || github.event.workflow_run.head_sha }}
           SELF_CHECK_ID: ${{ job.check_run_id }}
-          SUITE_ID: ${{ github.event.check_suite.id }}
+          EVENT_NAME: ${{ github.event_name }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_NAME: ${{ github.event.workflow_run.name }}
+          WR_PR_NUMBERS: ${{ join(github.event.workflow_run.pull_requests.*.number, ',') }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os, re, subprocess, sys
 
           repo = os.environ["REPO"]
-          sha = os.environ["HEAD_SHA"]
+          sha = os.environ.get("HEAD_SHA", "")
           self_id = os.environ.get("SELF_CHECK_ID", "")
-          suite_id = os.environ.get("SUITE_ID", "")
+          event_name = os.environ.get("EVENT_NAME", "")
+          wr_conclusion = os.environ.get("WR_CONCLUSION", "")
+          wr_event = os.environ.get("WR_EVENT", "")
+          wr_name = os.environ.get("WR_NAME", "")
+          wr_prs = [n for n in os.environ.get("WR_PR_NUMBERS", "").split(",") if n.strip()]
 
           ALLOWED_UPDATE_TYPES = {"version-update:semver-patch", "version-update:semver-minor"}
           COMMITTER_LOGINS = ("dependabot[bot]", "web-flow")
@@ -151,19 +169,28 @@ jobs:
               if classic_ok:
                   print(f"PR #{pr_num}: classic commit status success ({total} status(es)).")
 
-          if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
-              stop("Invalid head_sha. Not merging.")
+          # 0. When triggered through workflow_run, only act on a successful
+          #    pull_request workflow run (never on this auto-merge workflow itself).
+          if event_name == "workflow_run":
+              if wr_name == "Dependabot Auto-Merge":
+                  stop("workflow_run belongs to the auto-merge workflow itself. Nothing to do.")
+              if wr_conclusion != "success":
+                  stop(f"Triggering workflow run concluded {wr_conclusion!r}, not success. Nothing to do.")
+              if wr_event != "pull_request":
+                  stop(f"Triggering workflow run was caused by {wr_event!r}, not pull_request. Nothing to do.")
 
-          # Do not react to the completion of this auto-merge workflow itself
-          # (its own successful check suite would otherwise retrigger it).
-          if suite_id:
-              suite_runs = api(f"repos/{repo}/check-suites/{suite_id}/check-runs?per_page=100") or {}
-              names = [r.get("name", "") for r in suite_runs.get("check_runs", [])]
-              if names and all(n == "auto-merge" or n.startswith("auto-merge / ") for n in names):
-                  stop("Check suite belongs to the auto-merge workflow itself. Nothing to do.")
+          if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+              stop("Invalid or missing head_sha. Not merging.")
 
           # 1. Open, non-draft, same-repo Dependabot pull request for this head commit.
-          pulls = api(f"repos/{repo}/commits/{sha}/pulls?per_page=100") or []
+          pulls = []
+          for n in wr_prs:
+              if re.fullmatch(r"[0-9]+", n):
+                  p = api(f"repos/{repo}/pulls/{n}")
+                  if p:
+                      pulls.append(p)
+          if not any((p.get("head") or {}).get("sha") == sha for p in pulls):
+              pulls = api(f"repos/{repo}/commits/{sha}/pulls?per_page=100") or []
           candidates = [
               p
               for p in pulls
