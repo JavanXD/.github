@@ -41,6 +41,7 @@ jobs:
       contents: write
       pull-requests: write
       checks: read
+      statuses: read
     steps:
       # The hardened Plesk runner image has no GitHub CLI; fetch a pinned, checksum-verified gh only when missing.
       - name: Ensure GitHub CLI is available
